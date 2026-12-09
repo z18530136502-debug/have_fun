@@ -853,6 +853,11 @@
   @media (max-width: 680px) {
     .lyric-line { font-size: clamp(16px, 4.6vw, 26px); letter-spacing: .08em; }
   }
+  /* Stardust canvas overlay: sits above WebGL, below lyrics */
+  #stardustCanvas {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    z-index: 54; pointer-events: none;
+  }
 </style>
 </head>
 <body>
@@ -1197,6 +1202,8 @@
   <div class="lyric-line" id="lyricCur"></div>
   <div class="lyric-line" id="lyricNext"></div>
 </div>
+<!-- Stardust: particles rising from the lyric line toward the crown -->
+<canvas id="stardustCanvas" aria-hidden="true"></canvas>
 
 <script>
 (() => {
@@ -1217,6 +1224,9 @@ const BGM_CONFIG = {
   loop: true,       // 是否循环播放
   fadeIn: 2.5,      // 淡入秒数（开场更柔和）
   autoStart: true,  // 首次点击/触摸/按键后自动播放（浏览器规定必须交互后才能播）
+
+  // 歌词随动开关：每句出现时触发光粒呼吸 / 星尘 / 情绪换色（可在控制台关）
+  lyricFX: { pulse: true, stardust: true, moodColor: true },
 
   // ↓↓↓ 歌词配置 ↓↓↓
   // 优先加载外部 LRC 文件（GitHub Pages 部署可正常 fetch）
@@ -1690,6 +1700,8 @@ const BgmPlayer = (() => {
   const lCur = document.getElementById('lyricCur');
   const lNext = document.getElementById('lyricNext');
   let lyrics = [], lyricIdx = -1, lyricRaf = 0, lyricsLoaded = false;
+  // 随动效果钩子：由后文场景代码注入实现（onLine(idx, text, isChorus)）
+  const hooks = window.BGM_LYRIC_HOOKS || (window.BGM_LYRIC_HOOKS = {});
 
   function parseLRC(text) {
     const out = [];
@@ -1735,7 +1747,15 @@ const BgmPlayer = (() => {
       const t = el.currentTime;
       let idx = -1;
       for (let i = 0; i < lyrics.length; i++) { if (lyrics[i].t <= t) idx = i; else break; }
-      if (idx !== lyricIdx) { lyricIdx = idx; paintLyric(idx); }
+      if (idx !== lyricIdx) {
+        lyricIdx = idx; paintLyric(idx);
+        // 逐句随动：光粒呼吸 / 星尘 / 情绪换色（isChorus：副歌句加强）
+        if (idx >= 0 && hooks.onLine) {
+          const text = lyrics[idx].txt;
+          const isChorus = /小酒窝|长睫毛|一辈子|爱你到老|无可救药/.test(text);
+          try { hooks.onLine(idx, text, isChorus); } catch (e) { /* 随动失败不影响歌词显示 */ }
+        }
+      }
     }
     lyricRaf = requestAnimationFrame(lyricTick);
   }
@@ -3856,6 +3876,7 @@ function rebuildFBOs() {
 
 const state = {
   mode: 0, autoOrbit: true, autoFireworks: true,
+  lyricPulse: 0.0,          // 歌词脉冲：每句切换时置 1，逐帧衰减，注入 uBeat 驱动全场景呼吸
   rapidCycle: false, cycleInterval: 2.2,
   fxaa: true, showPolaroids: true,
   bloomGain: 0.92, speed: 1.0, auroraGain: 1.15, snowDensity: 1.0,
@@ -4267,6 +4288,132 @@ function selectTheme(idx) {
   document.documentElement.style.setProperty('--glow', t.accent + '55');
   themeBtns.forEach((b, i) => b.classList.toggle('active', i === idx));
 }
+// ============================================================================
+// 11B-LYRICFX — 歌词随动：光粒呼吸 / 文字化星尘 / 情绪换色
+//    由 BGM_LYRIC_HOOKS.onLine(idx, text, isChorus) 在每句歌词切换时驱动
+// ============================================================================
+(() => {
+  const hooks = window.BGM_LYRIC_HOOKS || (window.BGM_LYRIC_HOOKS = {});
+  const cfg = BGM_CONFIG.lyricFX || {};
+
+  // ---- 1) 光粒呼吸：置脉冲，主循环的 audio.beatPulse 注入会消费它 ----
+  function doPulse(isChorus) {
+    if (cfg.pulse === false) return;
+    state.lyricPulse = Math.max(state.lyricPulse, isChorus ? 1.0 : 0.62);
+  }
+
+  // ---- 2) 文字化星尘：2D 粒子从歌词行位置升起，飘向画面中上方王冠 ----
+  const sd = document.getElementById('stardustCanvas');
+  const sctx = sd ? sd.getContext('2d') : null;
+  let sdW = 0, sdH = 0, sddpr = 1;
+  const stars = [];
+  function sizeStardust() {
+    if (!sd) return;
+    sddpr = Math.min(window.devicePixelRatio || 1, 2);
+    sdW = window.innerWidth; sdH = window.innerHeight;
+    sd.width = Math.max(1, Math.floor(sdW * sddpr));
+    sd.height = Math.max(1, Math.floor(sdH * sddpr));
+    sctx.setTransform(sddpr, 0, 0, sddpr, 0, 0);
+  }
+  sizeStardust();
+  window.addEventListener('resize', sizeStardust);
+
+  function spawnStardust(text, isChorus) {
+    if (cfg.stardust === false || !sctx) return;
+    const cur = document.getElementById('lyricCur');
+    if (!cur) return;
+    const r = cur.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    // 目标：画面中上部的王冠（约屏宽中线、垂直 35% 处）
+    const tx = sdW * 0.5, ty = sdH * 0.35;
+    const n = isChorus ? 46 : 20;
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#4df5c2';
+    for (let i = 0; i < n && stars.length < 260; i++) {
+      const sx = cx + (Math.random() - 0.5) * Math.min(r.width, sdW * 0.7);
+      const sy = cy + (Math.random() - 0.5) * 16;
+      stars.push({
+        x: sx, y: sy, ox: sx, oy: sy,
+        tx: tx + (Math.random() - 0.5) * sdW * 0.16,
+        ty: ty + (Math.random() - 0.5) * sdH * 0.14,
+        t: 0, dur: 1.1 + Math.random() * 0.9,
+        delay: Math.random() * 0.45,
+        size: 1.0 + Math.random() * (isChorus ? 2.6 : 1.9),
+        curve: (Math.random() - 0.5) * 130,
+        color: accent
+      });
+    }
+  }
+
+  function drawStardust(dt) {
+    if (!sctx) return;
+    sctx.clearRect(0, 0, sdW, sdH);
+    sctx.globalCompositeOperation = 'lighter';
+    for (let i = stars.length - 1; i >= 0; i--) {
+      const p = stars[i];
+      p.t += dt;
+      if (p.t < p.delay) continue;
+      const k = Math.min(1, (p.t - p.delay) / p.dur);
+      if (k >= 1) { stars.splice(i, 1); continue; }
+      const e = 1 - Math.pow(1 - k, 3); // easeOutCubic
+      const x = p.ox + (p.tx - p.ox) * e + Math.sin(k * Math.PI) * p.curve;
+      const y = p.oy + (p.ty - p.oy) * e - Math.sin(k * Math.PI) * 26; // 先上扬再收拢
+      const a = Math.sin(k * Math.PI) * 0.9;
+      const sz = p.size * (0.5 + Math.sin(k * Math.PI) * 0.8);
+      const g = sctx.createRadialGradient(x, y, 0, x, y, sz * 4);
+      g.addColorStop(0, `rgba(255,255,255,${a.toFixed(3)})`);
+      g.addColorStop(0.35, p.color);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      sctx.globalAlpha = a;
+      sctx.fillStyle = g;
+      sctx.beginPath(); sctx.arc(x, y, sz * 4, 0, Math.PI * 2); sctx.fill();
+    }
+    sctx.globalAlpha = 1;
+    sctx.globalCompositeOperation = 'source-over';
+  }
+
+  // ---- 3) 情绪换色：按歌词段落切主题，尾声放烟花（克制：只在关键句切） ----
+  const MOOD_MAP = [
+    { re: /小酒窝 长睫毛|是你最美的记号|迷人的无可救药/, theme: 2 },   // 副歌 → 鎏金圣殿（暖金）
+    { re: /一辈子暖暖的好|我永远爱你到老/, theme: 4, firework: true },  // 尾声 → 炽焰极夜（玫瑰金）+ 烟花
+    { re: /幸福开始有预兆|缘份让我们慢慢紧靠|一个依靠和一个拥抱/, theme: 0 } // 主歌 → 极光秘境（冷青绿）
+  ];
+  let currentMoodTheme = -1, lastMoodAt = -1e9;
+  function doMood(idx, text) {
+    if (cfg.moodColor === false) return;
+    const now = performance.now();
+    for (const m of MOOD_MAP) {
+      if (m.re.test(text)) {
+        // 同一主题不重复切；不同主题至少间隔 1.5 秒，避免整屏乱闪
+        if (m.theme === currentMoodTheme || now - lastMoodAt < 1500) return;
+        currentMoodTheme = m.theme; lastMoodAt = now;
+        selectTheme(m.theme);
+        if (m.firework) {
+          spawnFirework(0, CROWN_Y + 0.5, -0.8, 1.0, true);
+          audio.playFireworkBurst();
+        }
+        break;
+      }
+    }
+  }
+
+  // ---- hook 装配：歌词切换时三位一体 ----
+  hooks.onLine = function (idx, text, isChorus) {
+    doPulse(isChorus);
+    spawnStardust(text, isChorus);
+    doMood(idx, text);
+  };
+
+  // 把星尘帧绘制挂进主循环：用 rAF 独立跑（不改动 render 结构）
+  let lastT = performance.now();
+  function sdLoop(now) {
+    const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
+    if (stars.length) drawStardust(dt);
+    else if (sctx) sctx.clearRect(0, 0, sdW, sdH);
+    requestAnimationFrame(sdLoop);
+  }
+  requestAnimationFrame(sdLoop);
+})();
+
 THEMES.forEach((t, idx) => {
   const btn = document.createElement('button');
   btn.className = 'theme-btn' + (idx === 0 ? ' active' : '');
@@ -4957,6 +5104,10 @@ function render(now) {
 
   updatePalette(rawDt, state.rapidCycle);
   audio.update(rawDt, simTime);
+  // 歌词脉冲：每句出现时 state.lyricPulse=1，这里衰减并叠加到 uBeat 通道
+  // 让光粒/光环/极光/地面/倒影随歌词同步呼吸（与音频节拍无缝叠加）
+  state.lyricPulse *= Math.exp(-rawDt * 2.6);
+  if (state.lyricPulse > 0.002) audio.beatPulse = Math.min(1.6, audio.beatPulse + state.lyricPulse * 0.85);
 
   // Gently pause auto-orbit while hovering over an interactive gift/Polaroid/card so it's effortless to click!
   if (state.autoOrbit && !pointerIsDown && !isAnyModalOpen() && !state.hoveredItem) {
